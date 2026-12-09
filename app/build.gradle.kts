@@ -17,6 +17,8 @@ android {
         targetSdk = 35
         versionCode = 3
         versionName = "1.2"
+        // 휴대폰용 ARM만 포함해 용량 줄이기
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     signingConfigs {
