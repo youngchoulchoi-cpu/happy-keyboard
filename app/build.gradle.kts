@@ -15,8 +15,8 @@ android {
         applicationId = "com.happy.keyboard"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.2.1"
         // 휴대폰용 ARM만 포함해 용량 줄이기
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
