@@ -14,7 +14,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 @SuppressLint("ViewConstructor")
-class EmojiPanel(context: Context, private val listener: Listener) : LinearLayout(context) {
+class EmojiPanel(context: Context, private val pal: Palette, private val listener: Listener) : LinearLayout(context) {
 
     interface Listener {
         fun onEmoji(emoji: String)
@@ -25,7 +25,6 @@ class EmojiPanel(context: Context, private val listener: Listener) : LinearLayou
     }
 
     private val dp = resources.displayMetrics.density
-    private val pal = Theme.palette(context)
     private val tabs = LinearLayout(context)
     private val grid = GridView(context)
     private var current: List<String> = emptyList()
@@ -94,7 +93,7 @@ class EmojiPanel(context: Context, private val listener: Listener) : LinearLayou
         selected = i
         current = if (i == 0) listener.recentEmojis() else EmojiData.categories[i].second
         for (t in 0 until tabs.childCount) {
-            tabs.getChildAt(t).background = if (t == i) Theme.pill(context, active = true) else null
+            tabs.getChildAt(t).background = if (t == i) Theme.pill(context, active = true, pal = pal) else null
         }
         adapter.notifyDataSetChanged()
         grid.setSelection(0)
@@ -105,7 +104,7 @@ class EmojiPanel(context: Context, private val listener: Listener) : LinearLayou
         textSize = 15f
         setTextColor(pal.text)
         gravity = Gravity.CENTER
-        background = Theme.pill(context)
+        background = Theme.pill(context, pal = pal)
         setOnClickListener {
             performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
             onClick()
@@ -118,7 +117,7 @@ class EmojiPanel(context: Context, private val listener: Listener) : LinearLayou
         textSize = 20f
         setTextColor(pal.text)
         gravity = Gravity.CENTER
-        background = Theme.pill(context)
+        background = Theme.pill(context, pal = pal)
         val repeat = object : Runnable {
             override fun run() {
                 listener.onEmojiDelete()

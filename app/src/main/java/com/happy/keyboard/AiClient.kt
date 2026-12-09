@@ -17,6 +17,8 @@ enum class AiAction(val label: String, val instruction: String) {
     POLISH("다듬기", "Rewrite the text so it reads naturally and clearly. Keep the meaning and the language."),
     POLITE("존댓말", "Rewrite the text in polite, respectful Korean (존댓말). Keep the meaning."),
     CASUAL("반말", "Rewrite the text in friendly casual Korean (반말). Keep the meaning."),
+    SHORTEN("짧게", "Make the text shorter and more concise. Keep the key meaning and the language."),
+    EMOJIFY("이모지", "Add a few fitting emoji to the text. Keep the wording and the language."),
     TO_EN("영어로", "Translate the text into natural English."),
     TO_KO("한국어로", "Translate the text into natural Korean.")
 }

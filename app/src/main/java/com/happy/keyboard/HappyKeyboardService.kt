@@ -1,5 +1,7 @@
 package com.happy.keyboard
 
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Intent
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -16,16 +18,20 @@ import android.widget.LinearLayout
 import kotlin.math.roundToInt
 
 class HappyKeyboardService : InputMethodService(),
-    KeyboardView.Listener, EmojiPanel.Listener, AiPanel.Listener {
+    KeyboardView.Listener, EmojiPanel.Listener, AiPanel.Listener,
+    ClipboardPanel.Listener, EditPanel.Listener {
 
-    private enum class Panel { KEYS, EMOJI, AI }
+    private enum class Panel { KEYS, EMOJI, AI, CLIP, EDIT }
 
     private var keyboard: KeyboardView? = null
     private var toolbar: Toolbar? = null
     private var content: FrameLayout? = null
     private var emojiPanel: EmojiPanel? = null
     private var aiPanel: AiPanel? = null
+    private var clipPanel: ClipboardPanel? = null
+    private var editPanel: EditPanel? = null
     private var panel = Panel.KEYS
+    private var builtVersion = -1
 
     private val hangul = HangulComposer()
     private var mode = Mode.KO
@@ -44,30 +50,60 @@ class HappyKeyboardService : InputMethodService(),
     private var aiEnd = 0
 
     private val prefs by lazy { Prefs.of(this) }
+    private val clips by lazy { ClipboardStore(this) }
+    private val onDevice by lazy { OnDeviceAi(this) }
+    private val clipboard by lazy { getSystemService(CLIPBOARD_SERVICE) as ClipboardManager }
+
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener { captureClipboard() }
 
     override fun onCreate() {
         super.onCreate()
         alphaMode = if (prefs.getString(Prefs.ALPHA, "KO") == "EN") Mode.EN else Mode.KO
         mode = alphaMode
+        runCatching { clipboard.addPrimaryClipChangedListener(clipListener) }
     }
+
+    override fun onDestroy() {
+        runCatching { clipboard.removePrimaryClipChangedListener(clipListener) }
+        super.onDestroy()
+    }
+
+    private fun captureClipboard() {
+        runCatching {
+            val clip = clipboard.primaryClip ?: return
+            if (Build.VERSION.SDK_INT >= 33 &&
+                clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true
+            ) return
+            if (clip.itemCount == 0) return
+            val text = clip.getItemAt(0).coerceToText(this)?.toString() ?: return
+            clips.add(text)
+            if (panel == Panel.CLIP) clipPanel?.refresh()
+        }
+    }
+
+    // ---------- 화면 만들기 ----------
 
     override fun onCreateInputView(): View {
         val dp = resources.displayMetrics.density
+        val pal = Theme.palette(this)
+        builtVersion = prefs.getInt(Prefs.VERSION, 0)
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = GlassBackground(Theme.palette(this@HappyKeyboardService), dp)
+            background = GlassBackground(pal, dp, Theme.loadBackground(this@HappyKeyboardService), prefs.getFloat(Prefs.BG_DIM, 0.25f))
         }
-        val tb = Toolbar(this) { onTool(it) }
+        val tb = Toolbar(this, pal) { onTool(it) }
+        tb.tools = Prefs.toolbar(prefs)
         root.addView(tb, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, tb.preferredHeight()))
 
-        val kv = KeyboardView(this, this)
-        val emoji = EmojiPanel(this, this).apply { visibility = View.GONE }
-        val ai = AiPanel(this, this).apply { visibility = View.GONE }
+        val kv = KeyboardView(this, this, pal)
+        val emoji = EmojiPanel(this, pal, this)
+        val ai = AiPanel(this, pal, this)
+        val clip = ClipboardPanel(this, pal, clips, this)
+        val edit = EditPanel(this, pal, this)
         val frame = FrameLayout(this)
         val mp = FrameLayout.LayoutParams.MATCH_PARENT
-        frame.addView(kv, FrameLayout.LayoutParams(mp, mp))
-        frame.addView(emoji, FrameLayout.LayoutParams(mp, mp))
-        frame.addView(ai, FrameLayout.LayoutParams(mp, mp))
+        for (v in listOf(kv, emoji, ai, clip, edit)) frame.addView(v, FrameLayout.LayoutParams(mp, mp))
         root.addView(frame, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, kv.preferredHeight()))
 
         // Android 15 이상에서 내비게이션 바와 겹치지 않도록
@@ -81,17 +117,23 @@ class HappyKeyboardService : InputMethodService(),
             insets
         }
 
-        keyboard = kv; toolbar = tb; content = frame; emojiPanel = emoji; aiPanel = ai
-        panel = Panel.KEYS
+        keyboard = kv; toolbar = tb; content = frame
+        emojiPanel = emoji; aiPanel = ai; clipPanel = clip; editPanel = edit
         loadSettings()
+        showPanel(Panel.KEYS)
         refreshLayout()
         return root
+    }
+
+    private fun rebuild() {
+        setInputView(onCreateInputView())
     }
 
     override fun onEvaluateFullscreenMode(): Boolean = false
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        if (prefs.getInt(Prefs.VERSION, 0) != builtVersion) rebuild()
         hangul.reset()
         val cls = info.inputType and InputType.TYPE_MASK_CLASS
         mode = when (cls) {
@@ -104,6 +146,7 @@ class HappyKeyboardService : InputMethodService(),
         showPanel(Panel.KEYS)
         refreshLayout()
         updateAutoShift()
+        captureClipboard()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -152,8 +195,12 @@ class HappyKeyboardService : InputMethodService(),
     // ---------- 설정 · 레이아웃 ----------
 
     private fun loadSettings() {
+        val kv = keyboard ?: return
         scale = prefs.getFloat(Prefs.SCALE, 1f).coerceIn(Prefs.MIN_SCALE, Prefs.MAX_SCALE)
-        keyboard?.hapticEnabled = prefs.getBoolean(Prefs.HAPTIC, true)
+        kv.hapticEnabled = prefs.getBoolean(Prefs.HAPTIC, true)
+        kv.soundEnabled = prefs.getBoolean(Prefs.SOUND, false)
+        kv.popupEnabled = prefs.getBoolean(Prefs.KEY_POPUP, true)
+        kv.oneHand = when (prefs.getString(Prefs.ONE_HAND, "off")) { "left" -> 1; "right" -> 2; else -> 0 }
         applyScale(save = false)
     }
 
@@ -188,30 +235,50 @@ class HappyKeyboardService : InputMethodService(),
         v.mode = mode
         v.enterAccent = accent
         v.shiftState = shift
-        v.rows = Layouts.build(mode, alphaMode, label)
+        v.rows = Layouts.build(
+            mode, alphaMode, label,
+            numberRow = prefs.getBoolean(Prefs.NUMBER_ROW, false),
+            longPress = prefs.getBoolean(Prefs.LONG_PRESS, true)
+        )
+        applyScale(save = false)
     }
+
+    private fun alphaLabel() = if (alphaMode == Mode.KO) "가나다" else "ABC"
 
     private fun showPanel(p: Panel) {
         panel = p
         keyboard?.visibility = if (p == Panel.KEYS) View.VISIBLE else View.INVISIBLE
         emojiPanel?.visibility = if (p == Panel.EMOJI) View.VISIBLE else View.GONE
         aiPanel?.visibility = if (p == Panel.AI) View.VISIBLE else View.GONE
+        clipPanel?.visibility = if (p == Panel.CLIP) View.VISIBLE else View.GONE
+        editPanel?.visibility = if (p == Panel.EDIT) View.VISIBLE else View.GONE
         toolbar?.setActive(
             when (p) {
                 Panel.EMOJI -> Tool.EMOJI
                 Panel.AI -> Tool.AI
+                Panel.CLIP -> Tool.CLIPBOARD
+                Panel.EDIT -> Tool.EDIT
                 Panel.KEYS -> null
             }
         )
-        if (p == Panel.EMOJI) emojiPanel?.refresh(if (alphaMode == Mode.KO) "가나다" else "ABC")
+        when (p) {
+            Panel.EMOJI -> emojiPanel?.refresh(alphaLabel())
+            Panel.CLIP -> clipPanel?.refresh(alphaLabel())
+            Panel.EDIT -> editPanel?.reset()
+            else -> {}
+        }
         if (p != Panel.AI) aiRequest++
     }
+
+    private fun toggle(p: Panel) = showPanel(if (panel == p) Panel.KEYS else p)
 
     // ---------- 툴바 ----------
 
     private fun onTool(tool: Tool) {
         when (tool) {
-            Tool.EMOJI -> showPanel(if (panel == Panel.EMOJI) Panel.KEYS else Panel.EMOJI)
+            Tool.EMOJI -> toggle(Panel.EMOJI)
+            Tool.CLIPBOARD -> toggle(Panel.CLIP)
+            Tool.EDIT -> toggle(Panel.EDIT)
             Tool.AI -> if (panel == Panel.AI) showPanel(Panel.KEYS) else {
                 showPanel(Panel.AI)
                 onAiRun(AiAction.SPELL)
@@ -223,6 +290,27 @@ class HappyKeyboardService : InputMethodService(),
             Tool.RESIZE -> {
                 showPanel(Panel.KEYS)
                 toolbar?.showResize(percent())
+            }
+            Tool.ONE_HAND -> {
+                val kv = keyboard ?: return
+                val next = (kv.oneHand + 1) % 3
+                prefs.edit().putString(Prefs.ONE_HAND, listOf("off", "left", "right")[next]).apply()
+                kv.oneHand = next
+                showPanel(Panel.KEYS)
+            }
+            Tool.THEME -> {
+                val ids = Theme.THEMES.map { it.id }.filter { it != "auto" }
+                val cur = prefs.getString(Prefs.THEME, "auto")
+                val next = ids[(ids.indexOf(cur) + 1).mod(ids.size)]
+                Prefs.edit(this) { putString(Prefs.THEME, next) }
+                rebuild()
+                refreshLayout()
+                updateAutoShift()
+            }
+            Tool.NUMBERS -> {
+                prefs.edit().putBoolean(Prefs.NUMBER_ROW, !prefs.getBoolean(Prefs.NUMBER_ROW, false)).apply()
+                showPanel(Panel.KEYS)
+                refreshLayout()
             }
             Tool.SIZE_DOWN -> changeScale(scale - 0.05f)
             Tool.SIZE_UP -> changeScale(scale + 0.05f)
@@ -259,6 +347,7 @@ class HappyKeyboardService : InputMethodService(),
 
     private fun updateAutoShift() {
         if (mode != Mode.EN || shift == 2) return
+        if (!prefs.getBoolean(Prefs.AUTO_CAP, true)) return
         val ic = currentInputConnection ?: return
         val ei = currentInputEditorInfo ?: return
         setShift(if (ic.getCursorCapsMode(ei.inputType) != 0) 1 else 0)
@@ -281,6 +370,19 @@ class HappyKeyboardService : InputMethodService(),
             }
             KeyType.SPACER -> {}
         }
+    }
+
+    override fun onKeyText(text: String) {
+        flush()
+        currentInputConnection?.commitText(text, 1)
+        if (shift == 1) setShift(0)
+    }
+
+    override fun onOneHandFlip() {
+        val kv = keyboard ?: return
+        val next = if (kv.oneHand == 1) 2 else 1
+        prefs.edit().putString(Prefs.ONE_HAND, if (next == 1) "left" else "right").apply()
+        kv.oneHand = next
     }
 
     private fun switchMode(m: Mode) {
@@ -338,8 +440,8 @@ class HappyKeyboardService : InputMethodService(),
         flush()
         val now = SystemClock.uptimeMillis()
         val before = ic.getTextBeforeCursor(2, 0)
-        if (now - lastSpaceTap < 450 && before != null && before.length == 2 &&
-            before[1] == ' ' && before[0].isLetterOrDigit()
+        if (prefs.getBoolean(Prefs.DOUBLE_SPACE, true) && now - lastSpaceTap < 450 &&
+            before != null && before.length == 2 && before[1] == ' ' && before[0].isLetterOrDigit()
         ) {
             ic.deleteSurroundingText(1, 0)
             ic.commitText(". ", 1)
@@ -403,20 +505,68 @@ class HappyKeyboardService : InputMethodService(),
     override fun recentEmojis(): List<String> =
         prefs.getString(Prefs.RECENT, "").orEmpty().split(" ").filter { it.isNotEmpty() }
 
+    // ---------- 클립보드 ----------
+
+    override fun onClipPaste(text: String) {
+        flush()
+        currentInputConnection?.commitText(text, 1)
+    }
+
+    override fun onClipClose() = showPanel(Panel.KEYS)
+
+    // ---------- 텍스트 편집 ----------
+
+    private fun sendKey(code: Int, meta: Int) {
+        val ic = currentInputConnection ?: return
+        val t = SystemClock.uptimeMillis()
+        ic.sendKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0, meta))
+        ic.sendKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0, meta))
+    }
+
+    override fun onEdit(op: EditPanel.Op, selecting: Boolean) {
+        val ic = currentInputConnection ?: return
+        flush()
+        val shiftMeta = if (selecting) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
+        val ctrl = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        when (op) {
+            EditPanel.Op.LEFT -> sendKey(KeyEvent.KEYCODE_DPAD_LEFT, shiftMeta)
+            EditPanel.Op.RIGHT -> sendKey(KeyEvent.KEYCODE_DPAD_RIGHT, shiftMeta)
+            EditPanel.Op.UP -> sendKey(KeyEvent.KEYCODE_DPAD_UP, shiftMeta)
+            EditPanel.Op.DOWN -> sendKey(KeyEvent.KEYCODE_DPAD_DOWN, shiftMeta)
+            EditPanel.Op.HOME -> sendKey(KeyEvent.KEYCODE_MOVE_HOME, shiftMeta or ctrl)
+            EditPanel.Op.END -> sendKey(KeyEvent.KEYCODE_MOVE_END, shiftMeta or ctrl)
+            EditPanel.Op.SELECT -> {}
+            EditPanel.Op.SELECT_ALL -> ic.performContextMenuAction(android.R.id.selectAll)
+            EditPanel.Op.COPY -> ic.performContextMenuAction(android.R.id.copy)
+            EditPanel.Op.CUT -> ic.performContextMenuAction(android.R.id.cut)
+            EditPanel.Op.PASTE -> ic.performContextMenuAction(android.R.id.paste)
+            EditPanel.Op.DELETE -> handleDelete()
+            EditPanel.Op.CLOSE -> showPanel(Panel.KEYS)
+        }
+    }
+
     // ---------- AI ----------
+
+    private fun useDeviceAi() = prefs.getString(Prefs.AI_ENGINE, Prefs.ENGINE_DEVICE) == Prefs.ENGINE_DEVICE
 
     override fun onAiRun(action: AiAction) {
         val panelView = aiPanel ?: return
         val ic = currentInputConnection ?: return
         flush()
         aiResult = null
+        val device = useDeviceAi()
+        panelView.setEngine(
+            if (device) "기기 내 AI (Gemini Nano · 무료 · 오프라인)"
+            else "API: " + (if (prefs.getString(Prefs.AI_PROVIDER, AiClient.GEMINI) == AiClient.CLAUDE) "Claude" else "Gemini") +
+                " · " + Prefs.model(prefs)
+        )
         if (isPassword(currentInputEditorInfo)) {
             panelView.showMessage("🔒 비밀번호 입력칸에서는 AI 기능을 쓸 수 없습니다.")
             return
         }
         val key = prefs.getString(Prefs.AI_KEY, "")?.trim().orEmpty()
-        if (key.isEmpty()) {
-            panelView.showMessage("AI 기능을 쓰려면 API 키가 필요합니다.\n아래 ⚙ 설정을 눌러 키를 입력해 주세요.")
+        if (!device && key.isEmpty()) {
+            panelView.showMessage("API 키 방식이 선택되어 있지만 키가 없습니다.\n⚙ 설정에서 키를 입력하거나 'Galaxy·기기 내 AI'로 바꿔 주세요.")
             return
         }
 
@@ -452,25 +602,34 @@ class HappyKeyboardService : InputMethodService(),
             panelView.showMessage("고칠 글이 없습니다. 먼저 글을 입력하거나 선택해 주세요.")
             return
         }
-        if (original.length > 4000) {
-            panelView.showMessage("글이 너무 깁니다 (최대 4,000자). 고칠 부분만 선택한 뒤 다시 눌러 주세요.")
+        val limit = if (device && action != AiAction.TO_EN && action != AiAction.TO_KO) 250 else 4000
+        if (original.length > limit) {
+            panelView.showMessage("글이 너무 깁니다 (이 방식은 최대 ${limit}자). 고칠 부분만 선택한 뒤 다시 눌러 주세요.")
             return
         }
 
         val id = ++aiRequest
         panelView.showLoading(action)
-        val provider = prefs.getString(Prefs.AI_PROVIDER, AiClient.GEMINI) ?: AiClient.GEMINI
-        AiClient.run(provider, key, Prefs.model(prefs), action, original) { r ->
-            if (id != aiRequest) return@run
-            r.onSuccess {
-                aiResult = it
-                val compare = action != AiAction.TO_EN && action != AiAction.TO_KO
-                panelView.showResult(original, it, compare)
-            }.onFailure {
-                panelView.showMessage(
-                    "⚠️ 오류가 났습니다\n${it.message ?: it.javaClass.simpleName}\n\n인터넷 연결과 API 키·모델 이름을 확인해 주세요."
-                )
+        val done: (Result<String>) -> Unit = { r ->
+            if (id == aiRequest) {
+                r.onSuccess {
+                    aiResult = it
+                    val compare = action != AiAction.TO_EN && action != AiAction.TO_KO
+                    panelView.showResult(original, it, compare)
+                }.onFailure {
+                    val msg = if (it is OnDeviceAi.Unsupported) it.message.orEmpty()
+                    else "⚠️ 오류가 났습니다\n${it.message ?: it.javaClass.simpleName}\n\n" +
+                        (if (device) "기기 내 AI가 아직 준비되지 않았을 수 있습니다. 잠시 후 다시 시도하거나 설정에서 'API 키' 방식으로 바꿔 보세요."
+                        else "인터넷 연결과 API 키·모델 이름을 확인해 주세요.")
+                    panelView.showMessage(msg)
+                }
             }
+        }
+        if (device) {
+            onDevice.run(action, original, { msg -> if (id == aiRequest) panelView.showMessage(msg) }, done)
+        } else {
+            val provider = prefs.getString(Prefs.AI_PROVIDER, AiClient.GEMINI) ?: AiClient.GEMINI
+            AiClient.run(provider, key, Prefs.model(prefs), action, original, done)
         }
     }
 
@@ -493,6 +652,20 @@ class HappyKeyboardService : InputMethodService(),
         ic.endBatchEdit()
         aiResult = null
         showPanel(Panel.KEYS)
+    }
+
+    /** 삼성 글쓰기 도우미(Galaxy AI)는 다른 앱이 직접 부를 수 없어, 글을 선택해 선택 메뉴에서 쓰도록 안내 */
+    override fun onAiGalaxy() {
+        val ic = currentInputConnection ?: return
+        flush()
+        aiRequest++
+        ic.performContextMenuAction(android.R.id.selectAll)
+        aiPanel?.showMessage(
+            "글 전체를 선택했습니다.\n\n" +
+                "입력칸 위에 뜬 메뉴에서 ✨ Galaxy AI(글쓰기 도우미)를 누르세요.\n" +
+                "메뉴가 안 보이면 선택된 글을 한 번 길게 눌러 주세요.\n\n" +
+                "※ One UI 7 이상, Galaxy AI를 지원하는 갤럭시 기기에서만 됩니다."
+        )
     }
 
     override fun onAiClose() = showPanel(Panel.KEYS)

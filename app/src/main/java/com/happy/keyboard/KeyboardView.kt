@@ -9,6 +9,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.view.HapticFeedbackConstants
@@ -18,35 +19,41 @@ import kotlin.math.abs
 import kotlin.math.max
 
 @SuppressLint("ViewConstructor")
-class KeyboardView(context: Context, private val listener: Listener) : View(context) {
+class KeyboardView(context: Context, private val listener: Listener, private val pal: Palette) : View(context) {
 
     interface Listener {
         fun onKey(key: Key)
+        fun onKeyText(text: String)
         fun onCursorMove(steps: Int)
         fun onLangLongPress()
+        fun onOneHandFlip()
     }
-
-    private val pal = Theme.palette(context)
 
     private val dp = resources.displayMetrics.density
     private val rowH get() = 54 * dp * scale
-    private val topPad = 8 * dp
+    private val topPad = 6 * dp
     private val bottomPad = 6 * dp
     private val sidePad = 3 * dp
     private val hGap = 6 * dp
-    private val vGap = 11 * dp
-    private val radius = 11 * dp
+    private val vGap get() = 10 * dp * scale.coerceAtMost(1.1f)
+    private val radius = pal.radiusDp * dp
+    private val font = pal.fontScale
 
     var scale = 1f
         set(value) { field = value; layoutKeys(); requestLayout(); invalidate() }
     var hapticEnabled = true
+    var soundEnabled = false
+    var popupEnabled = true
+    /** 0: 끔, 1: 왼손, 2: 오른손 */
+    var oneHand = 0
+        set(value) { field = value; layoutKeys(); invalidate() }
 
-    fun preferredHeight(): Int = (topPad + 4 * rowH + bottomPad).toInt()
+    fun preferredHeight(): Int = (topPad + max(rows.size, 4) * rowH + bottomPad).toInt()
 
     var rows: List<List<Key>> = emptyList()
         set(value) {
             field = value
-            active.clear(); consumed.clear()
+            active.clear(); consumed.clear(); altShown.clear()
             layoutKeys(); requestLayout(); invalidate()
         }
     var mode = Mode.EN
@@ -56,8 +63,9 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     var enterAccent = false
         set(value) { field = value; invalidate() }
 
-    private val accent = Theme.ACCENT
+    private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val rect = RectF()
+    private val flipRect = RectF()
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1f * dp }
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -84,20 +92,30 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         layoutKeys()
     }
 
+    private fun areaLeft(): Float = if (oneHand == 2) width * 0.18f else 0f
+    private fun areaRight(): Float = if (oneHand == 1) width * 0.82f else width.toFloat()
+
     private fun layoutKeys() {
         if (width == 0) return
-        val avail = width - sidePad * 2
+        val l = areaLeft()
+        val r = areaRight()
+        val avail = r - l - sidePad * 2
         val unit = avail / 10f
-        rows.forEachIndexed { r, row ->
+        rows.forEachIndexed { ri, row ->
             val total = row.sumOf { it.weight.toDouble() }.toFloat()
-            var x = sidePad + (avail - total * unit) / 2f
-            val y = topPad + r * rowH
+            var x = l + sidePad + (avail - total * unit) / 2f
+            val y = topPad + ri * rowH
             for (k in row) {
                 val w = k.weight * unit
                 k.left = x + hGap / 2; k.right = x + w - hGap / 2
                 k.top = y + vGap / 2; k.bottom = y + rowH - vGap / 2
                 x += w
             }
+        }
+        when (oneHand) {
+            1 -> flipRect.set(r + 4 * dp, topPad + vGap / 2, width - 4 * dp, topPad + rows.size * rowH - vGap / 2)
+            2 -> flipRect.set(4 * dp, topPad + vGap / 2, l - 4 * dp, topPad + rows.size * rowH - vGap / 2)
+            else -> flipRect.setEmpty()
         }
     }
 
@@ -116,41 +134,52 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     // ---------- 그리기 ----------
 
     override fun onDraw(canvas: Canvas) {
-
         val pressed = active.values.toSet()
         for (row in rows) for (k in row) {
             if (k.type == KeyType.SPACER) continue
             drawKey(canvas, k, k in pressed)
         }
-        for (k in pressed) if (k.type == KeyType.CHAR && !spaceDragging) drawBubble(canvas, k)
+        if (!flipRect.isEmpty) drawFlip(canvas)
+        if (popupEnabled && !spaceDragging) {
+            for ((id, k) in active) if (k.type == KeyType.CHAR) drawBubble(canvas, k, altShown.contains(id))
+        }
+    }
+
+    private fun drawFlip(c: Canvas) {
+        drawGlassRect(c, flipRect.left, flipRect.top, flipRect.right, flipRect.bottom, pal.fnTop, pal.fnBottom, radius)
+        val cx = flipRect.centerX()
+        val cy = flipRect.centerY()
+        drawText(c, if (oneHand == 1) "▶" else "◀", cx, cy - 12 * dp, 18f * dp, pal.text, 0f)
+        drawText(c, "⤢", cx, cy + 16 * dp, 18f * dp, pal.subText, 0f)
     }
 
     private fun keyColors(k: Key, isPressed: Boolean): Pair<Int, Int> {
         val shiftOn = k.type == KeyType.SHIFT && shiftState > 0
         return when {
-            k.type == KeyType.ENTER && enterAccent -> if (isPressed) Pair(pal.fnTop, pal.fnBottom) else Pair(accent, accent)
+            k.type == KeyType.ENTER && enterAccent -> if (isPressed) Pair(pal.fnTop, pal.fnBottom) else Pair(pal.accent, pal.accent)
             shiftOn -> Pair(pal.activeKey, pal.activeKey)
             k.isFunction -> if (isPressed) Pair(pal.keyTop, pal.keyBottom) else Pair(pal.fnTop, pal.fnBottom)
             else -> if (isPressed) Pair(pal.fnTop, pal.fnBottom) else Pair(pal.keyTop, pal.keyBottom)
         }
     }
 
-    private fun drawGlassRect(c: Canvas, l: Float, t: Float, r: Float, b: Float, top: Int, bottom: Int, rad: Float) {
+    private fun drawGlassRect(c: Canvas, l: Float, t: Float, r: Float, b: Float, topColor: Int, bottomColor: Int, rad: Float) {
         shadowPaint.color = pal.shadow
         c.drawRoundRect(l, t + 1.3f * dp, r, b + 1.3f * dp, rad, rad, shadowPaint)
-        fill.shader = LinearGradient(0f, t, 0f, b, top, bottom, Shader.TileMode.CLAMP)
+        fill.shader = LinearGradient(0f, t, 0f, b, topColor, bottomColor, Shader.TileMode.CLAMP)
         c.drawRoundRect(l, t, r, b, rad, rad, fill)
         fill.shader = null
-        // 유리 테두리: 위쪽은 밝게, 아래로 갈수록 투명
-        stroke.shader = LinearGradient(0f, t, 0f, b, pal.highlight, 0x00FFFFFF, Shader.TileMode.CLAMP)
-        val i = stroke.strokeWidth / 2
-        c.drawRoundRect(l + i, t + i, r - i, b - i, rad - i, rad - i, stroke)
-        stroke.shader = null
+        if (pal.border) {
+            stroke.shader = LinearGradient(0f, t, 0f, b, pal.highlight, 0x00FFFFFF, Shader.TileMode.CLAMP)
+            val i = stroke.strokeWidth / 2
+            c.drawRoundRect(l + i, t + i, r - i, b - i, max(0f, rad - i), max(0f, rad - i), stroke)
+            stroke.shader = null
+        }
     }
 
     private fun drawKey(c: Canvas, k: Key, isPressed: Boolean) {
-        val (top, bottom) = keyColors(k, isPressed)
-        drawGlassRect(c, k.left, k.top, k.right, k.bottom, top, bottom, radius)
+        val (topColor, bottomColor) = keyColors(k, isPressed)
+        drawGlassRect(c, k.left, k.top, k.right, k.bottom, topColor, bottomColor, radius)
         if (spaceDragging) return
 
         val fg = when {
@@ -159,17 +188,17 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             else -> pal.text
         }
         val kh = k.bottom - k.top
+        val ks = (kh / (43 * dp)).coerceIn(0.75f, 1.25f) * font
         when (k.type) {
             KeyType.CHAR -> {
                 val label = Layouts.display(k.label, mode, shiftState > 0)
-                val big = mode == Mode.EN || mode == Mode.KO
-                drawText(c, label, k.cx, k.cy, (if (big) 23f else 22f) * dp, fg, if (mode == Mode.EN) -1.5f * dp else 0f)
+                drawText(c, label, k.cx, k.cy, 22f * dp * ks, fg, if (mode == Mode.EN) -1.5f * dp else 0f)
+                k.alt?.let { drawText(c, it, k.right - 7 * dp, k.top + 9 * dp, 10f * dp * font, pal.subText, 0f) }
             }
             KeyType.SHIFT -> drawShift(c, k.cx, k.cy, kh * 0.44f, fg)
             KeyType.DELETE -> drawDelete(c, k.cx, k.cy, kh * 0.44f, fg)
             KeyType.LANG -> drawGlobe(c, k.cx, k.cy, kh * 0.44f, fg)
-            KeyType.SPACE -> drawText(c, k.label, k.cx, k.cy, 16f * dp, fg, 0f)
-            else -> drawText(c, k.label, k.cx, k.cy, 16f * dp, fg, 0f)
+            else -> drawText(c, k.label, k.cx, k.cy, 15.5f * dp * ks, fg, 0f)
         }
     }
 
@@ -180,7 +209,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         c.drawText(s, cx, base, textPaint)
     }
 
-    private fun drawBubble(c: Canvas, k: Key) {
+    private fun drawBubble(c: Canvas, k: Key, showAlt: Boolean) {
         val kw = k.right - k.left
         val kh = k.bottom - k.top
         var l = k.left - kw * 0.28f
@@ -189,15 +218,21 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         if (r > width - 2 * dp) { l -= r - (width - 2 * dp); r = width - 2 * dp }
         val t = max(0f, k.top - kh * 1.25f)
         val neck = k.top + kh * 0.25f
+        val br = radius * 1.2f + 2 * dp
         shadowPaint.color = pal.shadow
-        c.drawRoundRect(l, t + 2 * dp, r, neck + 2 * dp, radius * 1.2f, radius * 1.2f, shadowPaint)
+        c.drawRoundRect(l, t + 2 * dp, r, neck + 2 * dp, br, br, shadowPaint)
         fill.shader = null
+        fill.color = if (showAlt) pal.accent else pal.bubble
+        c.drawRoundRect(l, t, r, neck, br, br, fill)
         fill.color = pal.bubble
-        c.drawRoundRect(l, t, r, neck, radius * 1.2f, radius * 1.2f, fill)
         c.drawRoundRect(k.left, k.top, k.right, k.bottom, radius, radius, fill)
         c.drawRect(k.left, neck - radius, k.right, k.top + kh * 0.5f, fill)
-        val label = Layouts.display(k.label, mode, shiftState > 0)
-        drawText(c, label, (l + r) / 2, (t + neck) / 2, 34f * dp, pal.text, 0f)
+        if (showAlt) {
+            fill.color = pal.accent
+            c.drawRect(l + br, neck - br, r - br, neck, fill)
+        }
+        val label = if (showAlt) k.alt.orEmpty() else Layouts.display(k.label, mode, shiftState > 0)
+        drawText(c, label, (l + r) / 2, (t + neck) / 2, 32f * dp * font, if (showAlt) 0xFFFFFFFF.toInt() else (if (pal.dark) 0xFFFFFFFF.toInt() else pal.text), 0f)
     }
 
     private fun drawShift(c: Canvas, cx: Float, cy: Float, s: Float, color: Int) {
@@ -264,6 +299,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
 
     private val active = LinkedHashMap<Int, Key>()
     private val consumed = HashSet<Int>()
+    private val altShown = HashSet<Int>()
     private val timer = Handler(Looper.getMainLooper())
     private var longPress: Runnable? = null
     private var repeat: Runnable? = null
@@ -272,8 +308,17 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     private var downX = 0f
     private var dragX = 0f
 
-    private fun haptic() {
+    private fun feedback(k: Key) {
         if (hapticEnabled) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        if (soundEnabled) {
+            val fx = when (k.type) {
+                KeyType.DELETE -> AudioManager.FX_KEYPRESS_DELETE
+                KeyType.SPACE -> AudioManager.FX_KEYPRESS_SPACEBAR
+                KeyType.ENTER -> AudioManager.FX_KEYPRESS_RETURN
+                else -> AudioManager.FX_KEYPRESS_STANDARD
+            }
+            audio.playSoundEffect(fx, -1f)
+        }
     }
 
     private fun cancelTimers() {
@@ -290,7 +335,14 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = e.actionIndex
                 val id = e.getPointerId(i)
-                val key = hit(e.getX(i), e.getY(i)) ?: return true
+                val x = e.getX(i)
+                val y = e.getY(i)
+                if (!flipRect.isEmpty && flipRect.contains(x, y)) {
+                    if (hapticEnabled) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    listener.onOneHandFlip()
+                    return true
+                }
+                val key = hit(x, y) ?: return true
                 // 빠른 연타: 이전에 누르고 있던 글자 키를 먼저 입력
                 val it = active.entries.iterator()
                 while (it.hasNext()) {
@@ -301,7 +353,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                     }
                 }
                 active[id] = key
-                onPress(id, key, e.getX(i))
+                onPress(id, key, x)
                 invalidate()
             }
             MotionEvent.ACTION_MOVE -> {
@@ -311,10 +363,11 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                     val x = e.getX(i)
                     if (k.type == KeyType.SPACE) {
                         onSpaceMove(id, x)
-                    } else if (k.type == KeyType.CHAR) {
+                    } else if (k.type == KeyType.CHAR && id !in consumed) {
                         val nk = hit(x, e.getY(i))
                         if (nk != null && nk !== k && nk.type == KeyType.CHAR) {
                             active[id] = nk
+                            scheduleAlt(id, nk)
                             invalidate()
                         }
                     }
@@ -323,14 +376,15 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val id = e.getPointerId(e.actionIndex)
                 val k = active.remove(id)
-                if (k != null && (k.type == KeyType.DELETE || k.type == KeyType.SPACE || k.type == KeyType.LANG)) cancelTimers()
+                if (k != null) cancelTimers()
                 if (k != null && id !in consumed && firesOnUp(k)) listener.onKey(k)
                 consumed.remove(id)
+                altShown.remove(id)
                 if (id == spaceId) { spaceId = -1; spaceDragging = false }
                 invalidate()
             }
             MotionEvent.ACTION_CANCEL -> {
-                active.clear(); consumed.clear(); cancelTimers()
+                active.clear(); consumed.clear(); altShown.clear(); cancelTimers()
                 spaceId = -1; spaceDragging = false
                 invalidate()
             }
@@ -338,9 +392,26 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         return true
     }
 
+    private fun scheduleAlt(id: Int, key: Key) {
+        longPress?.let { timer.removeCallbacks(it) }
+        val alt = key.alt ?: return
+        val r = Runnable {
+            if (active[id] === key && id !in consumed) {
+                consumed.add(id)
+                altShown.add(id)
+                if (hapticEnabled) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                listener.onKeyText(alt)
+                invalidate()
+            }
+        }
+        longPress = r
+        timer.postDelayed(r, 380)
+    }
+
     private fun onPress(id: Int, key: Key, x: Float) {
-        haptic()
+        feedback(key)
         when (key.type) {
+            KeyType.CHAR -> scheduleAlt(id, key)
             KeyType.DELETE -> {
                 listener.onKey(key)
                 cancelTimers()
@@ -348,7 +419,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                     override fun run() {
                         if (!active.containsKey(id)) return
                         listener.onKey(key)
-                        haptic()
+                        if (hapticEnabled) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                         timer.postDelayed(this, 60)
                     }
                 }
@@ -359,11 +430,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             KeyType.SPACE -> {
                 spaceId = id; downX = x; dragX = x; spaceDragging = false
                 cancelTimers()
-                val r = Runnable {
-                    if (active[id]?.type == KeyType.SPACE) {
-                        startSpaceDrag(id, dragX)
-                    }
-                }
+                val r = Runnable { if (active[id]?.type == KeyType.SPACE) startSpaceDrag(id, dragX) }
                 longPress = r
                 timer.postDelayed(r, 350)
             }
@@ -386,7 +453,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         spaceDragging = true
         consumed.add(id)
         dragX = x
-        haptic()
+        if (hapticEnabled) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         invalidate()
     }
 

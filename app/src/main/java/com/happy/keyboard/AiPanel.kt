@@ -15,17 +15,18 @@ import android.widget.ScrollView
 import android.widget.TextView
 
 @SuppressLint("ViewConstructor")
-class AiPanel(context: Context, private val listener: Listener) : LinearLayout(context) {
+class AiPanel(context: Context, private val pal: Palette, private val listener: Listener) : LinearLayout(context) {
 
     interface Listener {
         fun onAiRun(action: AiAction)
         fun onAiApply()
         fun onAiClose()
         fun onAiSettings()
+        fun onAiGalaxy()
     }
 
     private val dp = resources.displayMetrics.density
-    private val pal = Theme.palette(context)
+    private val engineLabel = TextView(context)
     private val chips = LinearLayout(context)
     private val result = TextView(context)
     private val applyBtn: TextView
@@ -51,20 +52,26 @@ class AiPanel(context: Context, private val listener: Listener) : LinearLayout(c
             addView(chips)
         }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
+        engineLabel.textSize = 11f
+        engineLabel.setTextColor(pal.subText)
+        engineLabel.setPadding(m * 3, 0, m * 3, 0)
+        addView(engineLabel, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
         result.textSize = 16f
         result.setTextColor(pal.text)
         result.setLineSpacing(0f, 1.25f)
         val pad = (12 * dp).toInt()
         result.setPadding(pad, pad, pad, pad)
         addView(ScrollView(context).apply {
-            background = Theme.pill(context, active = true)
+            background = Theme.pill(context, active = true, pal = pal)
             addView(result)
         }, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { setMargins(m * 2, m, m * 2, m) })
 
         val bottom = LinearLayout(context).apply { orientation = HORIZONTAL }
         val bh = (42 * dp).toInt()
         bottom.addView(button("닫기", false) { listener.onAiClose() }, LayoutParams(0, bh, 1f).apply { setMargins(m, m, m, m) })
-        bottom.addView(button("⚙ 설정", false) { listener.onAiSettings() }, LayoutParams(0, bh, 1f).apply { setMargins(m, m, m, m) })
+        bottom.addView(button("Galaxy AI", false) { listener.onAiGalaxy() }, LayoutParams(0, bh, 1.2f).apply { setMargins(m, m, m, m) })
+        bottom.addView(button("⚙", false) { listener.onAiSettings() }, LayoutParams(0, bh, 0.6f).apply { setMargins(m, m, m, m) })
         applyBtn = button("적용", true) { listener.onAiApply() }
         bottom.addView(applyBtn, LayoutParams(0, bh, 1.6f).apply { setMargins(m, m, m, m) })
         addView(bottom, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = m })
@@ -78,16 +85,20 @@ class AiPanel(context: Context, private val listener: Listener) : LinearLayout(c
         typeface = if (accent) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         setTextColor(if (accent) 0xFFFFFFFF.toInt() else pal.text)
         gravity = Gravity.CENTER
-        background = Theme.pill(context, accent = accent)
+        background = Theme.pill(context, accent = accent, pal = pal)
         setOnClickListener { onClick() }
     }
 
     private fun markSelected() {
         AiAction.entries.forEachIndexed { i, a ->
             val v = chips.getChildAt(i) as TextView
-            v.background = Theme.pill(context, accent = a == selected)
+            v.background = Theme.pill(context, accent = a == selected, pal = pal)
             v.setTextColor(if (a == selected) 0xFFFFFFFF.toInt() else pal.text)
         }
+    }
+
+    fun setEngine(label: String) {
+        engineLabel.text = label
     }
 
     fun showLoading(action: AiAction) {
@@ -142,7 +153,7 @@ class AiPanel(context: Context, private val listener: Listener) : LinearLayout(c
                 val s = out.length
                 out.append(y[j])
                 if (y[j].isNotBlank()) {
-                    out.setSpan(ForegroundColorSpan(Theme.ACCENT), s, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    out.setSpan(ForegroundColorSpan(pal.accent), s, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     out.setSpan(StyleSpan(Typeface.BOLD), s, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     out.setSpan(BackgroundColorSpan(0x220A84FF), s, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }

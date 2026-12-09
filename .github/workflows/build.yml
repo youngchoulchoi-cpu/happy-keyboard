@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 jobs:
   build:
@@ -24,17 +25,52 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
+      - name: Restore signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > app/release.jks
+            echo "SIGNED=release" >> "$GITHUB_ENV"
+          else
+            echo "::warning::KEYSTORE_BASE64 / KEYSTORE_PASSWORD secret이 없어 임시 디버그 키로 서명합니다."
+            echo "SIGNED=debug" >> "$GITHUB_ENV"
+          fi
+
       - name: Build APK
-        run: gradle assembleRelease --no-daemon --stacktrace
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set -o pipefail
+          gradle assembleRelease --no-daemon --console=plain 2>&1 | tee build.log
+
+      - name: Report build errors
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo '```'
+            grep -E "^e: |error:|FAILURE|What went wrong|Could not|> " build.log | head -80
+            echo '```'
+          } > report.md
+          gh issue create --title "Build failed #${{ github.run_number }}" --body-file report.md || true
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk HappyKeyboard.apk
+        run: |
+          if [ "$SIGNED" = "release" ]; then
+            cp app/build/outputs/apk/release/app-release.apk HappyKeyboard.apk
+          else
+            cp app/build/outputs/apk/release/app-release.apk HappyKeyboard-temp-signed.apk
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: HappyKeyboard-apk
-          path: HappyKeyboard.apk
+          path: "*.apk"
 
       - name: Publish release
         if: github.event_name != 'pull_request'
@@ -42,4 +78,5 @@ jobs:
         with:
           tag_name: build-${{ github.run_number }}
           name: 해피 키보드 build ${{ github.run_number }}
-          files: HappyKeyboard.apk
+          body: ${{ env.SIGNED == 'release' && '정식 키로 서명된 버전입니다. 정식 서명 버전끼리는 지우지 않고 덮어 설치할 수 있습니다.' || '⚠️ 정식 키가 등록되지 않아 임시 키로 서명되었습니다.' }}
+          files: "*.apk"
