@@ -48,6 +48,11 @@ class HappyKeyboardService : InputMethodService(),
     private var aiTarget = Target.RANGE
     private var aiStart = 0
     private var aiEnd = 0
+    private var aiOriginal = ""
+    private var aiAction = AiAction.SPELL
+    private var aiPackage: String? = null
+    private var aiExternal = false // 투명 화면에서 기기 내 AI 실행 중
+    private var aiMessage: String? = null
 
     private val prefs by lazy { Prefs.of(this) }
     private val clips by lazy { ClipboardStore(this) }
@@ -120,7 +125,7 @@ class HappyKeyboardService : InputMethodService(),
         keyboard = kv; toolbar = tb; content = frame
         emojiPanel = emoji; aiPanel = ai; clipPanel = clip; editPanel = edit
         loadSettings()
-        showPanel(Panel.KEYS)
+        showPanel(Panel.KEYS, reset = false)
         refreshLayout()
         return root
     }
@@ -143,15 +148,27 @@ class HappyKeyboardService : InputMethodService(),
         shift = 0
         loadSettings()
         toolbar?.hideResize()
-        showPanel(Panel.KEYS)
         refreshLayout()
         updateAutoShift()
         captureClipboard()
+        // 기기 내 AI 실행 때문에 키보드가 잠깐 닫혔다 다시 열린 경우 AI 화면을 이어서 보여줌
+        if ((aiExternal || aiResult != null || aiMessage != null) && info.packageName == aiPackage) {
+            showPanel(Panel.AI)
+            val r = aiResult
+            val m = aiMessage
+            when {
+                r != null -> aiPanel?.showResult(aiOriginal, r, aiAction != AiAction.TO_EN && aiAction != AiAction.TO_KO)
+                m != null -> aiPanel?.showMessage(m)
+                else -> aiPanel?.showLoading(aiAction)
+            }
+        } else {
+            showPanel(Panel.KEYS)
+        }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         flush()
-        aiRequest++
+        if (!aiExternal) aiRequest++
         super.onFinishInputView(finishingInput)
     }
 
@@ -245,7 +262,7 @@ class HappyKeyboardService : InputMethodService(),
 
     private fun alphaLabel() = if (alphaMode == Mode.KO) "가나다" else "ABC"
 
-    private fun showPanel(p: Panel) {
+    private fun showPanel(p: Panel, reset: Boolean = true) {
         panel = p
         keyboard?.visibility = if (p == Panel.KEYS) View.VISIBLE else View.INVISIBLE
         emojiPanel?.visibility = if (p == Panel.EMOJI) View.VISIBLE else View.GONE
@@ -267,7 +284,7 @@ class HappyKeyboardService : InputMethodService(),
             Panel.EDIT -> editPanel?.reset()
             else -> {}
         }
-        if (p != Panel.AI) aiRequest++
+        if (p != Panel.AI && reset) { aiRequest++; aiExternal = false; aiResult = null; aiMessage = null }
     }
 
     private fun toggle(p: Panel) = showPanel(if (panel == p) Panel.KEYS else p)
@@ -609,24 +626,46 @@ class HappyKeyboardService : InputMethodService(),
         }
 
         val id = ++aiRequest
+        aiMessage = null
+        aiOriginal = original
+        aiAction = action
+        aiPackage = currentInputEditorInfo?.packageName
         panelView.showLoading(action)
         val done: (Result<String>) -> Unit = { r ->
+            aiExternal = false
             if (id == aiRequest) {
                 r.onSuccess {
                     aiResult = it
                     val compare = action != AiAction.TO_EN && action != AiAction.TO_KO
-                    panelView.showResult(original, it, compare)
+                    aiPanel?.showResult(original, it, compare)
                 }.onFailure {
-                    val msg = if (it is OnDeviceAi.Unsupported) it.message.orEmpty()
+                    val text = it.message.orEmpty()
+                    val msg = if (it is OnDeviceAi.Unsupported) text
+                    else if (text.contains("error code 30") || text.contains("BACKGROUND")) "⚠️ 기기 AI가 키보드에서의 요청을 거부했습니다 (화면 앞 앱 제한).\n다시 한 번 눌러 보시고, 계속 안 되면 설정에서 'API 키' 방식으로 바꿔 주세요."
+                    else if (text.contains("BUSY") || text.contains("error code 9")) "⚠️ 기기 AI 사용 한도에 잠시 걸렸습니다. 1분 뒤 다시 시도해 주세요."
                     else "⚠️ 오류가 났습니다\n${it.message ?: it.javaClass.simpleName}\n\n" +
                         (if (device) "기기 내 AI가 아직 준비되지 않았을 수 있습니다. 잠시 후 다시 시도하거나 설정에서 'API 키' 방식으로 바꿔 보세요."
                         else "인터넷 연결과 API 키·모델 이름을 확인해 주세요.")
-                    panelView.showMessage(msg)
+                    aiMessage = msg
+                    aiPanel?.showMessage(msg)
                 }
             }
         }
-        if (device) {
-            onDevice.run(action, original, { msg -> if (id == aiRequest) panelView.showMessage(msg) }, done)
+        val progress: (String) -> Unit = { msg -> if (id == aiRequest) aiPanel?.showMessage(msg) }
+        if (device && (action == AiAction.TO_EN || action == AiAction.TO_KO)) {
+            // 번역 모델은 AICore를 쓰지 않아 키보드에서 바로 실행 가능
+            onDevice.run(action, original, progress, done)
+        } else if (device) {
+            // AICore는 맨 앞 앱에서만 동작 → 투명 화면을 잠깐 띄워 실행
+            aiExternal = true
+            AiRunnerActivity.action = action
+            AiRunnerActivity.text = original
+            AiRunnerActivity.progress = progress
+            AiRunnerActivity.callback = done
+            startActivity(
+                Intent(this, AiRunnerActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            )
         } else {
             val provider = prefs.getString(Prefs.AI_PROVIDER, AiClient.GEMINI) ?: AiClient.GEMINI
             AiClient.run(provider, key, Prefs.model(prefs), action, original, done)
