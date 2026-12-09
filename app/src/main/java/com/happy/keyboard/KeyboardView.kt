@@ -2,22 +2,18 @@ package com.happy.keyboard
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
-import android.view.WindowInsets
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -30,43 +26,22 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         fun onLangLongPress()
     }
 
-    private class Palette(
-        val bgTop: Int, val bgBottom: Int, val glowA: Int, val glowB: Int,
-        val keyTop: Int, val keyBottom: Int, val fnTop: Int, val fnBottom: Int,
-        val text: Int, val highlight: Int, val shadow: Int, val bubble: Int,
-        val activeKey: Int, val activeText: Int
-    )
-
-    private val light = Palette(
-        bgTop = 0xFFEDEFF4.toInt(), bgBottom = 0xFFD3D7DF.toInt(),
-        glowA = 0x407AB8FF, glowB = 0x38C79BFF,
-        keyTop = 0xF7FFFFFF.toInt(), keyBottom = 0xE0FFFFFF.toInt(),
-        fnTop = 0x8CAEB4C0.toInt(), fnBottom = 0x80A0A7B4.toInt(),
-        text = 0xFF0E0E10.toInt(), highlight = 0xE6FFFFFF.toInt(), shadow = 0x30000000,
-        bubble = 0xFFFFFFFF.toInt(), activeKey = 0xFFFFFFFF.toInt(), activeText = 0xFF0E0E10.toInt()
-    )
-
-    private val dark = Palette(
-        bgTop = 0xFF2C2D33.toInt(), bgBottom = 0xFF18181C.toInt(),
-        glowA = 0x403A6FD8, glowB = 0x386A3FC0,
-        keyTop = 0x66FFFFFF, keyBottom = 0x47FFFFFF,
-        fnTop = 0x33FFFFFF, fnBottom = 0x24FFFFFF,
-        text = 0xFFFFFFFF.toInt(), highlight = 0x80FFFFFF.toInt(), shadow = 0x66000000,
-        bubble = 0xFF64646C.toInt(), activeKey = 0xFFF2F2F5.toInt(), activeText = 0xFF0E0E10.toInt()
-    )
-
-    private val pal: Palette =
-        if ((resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES) dark else light
+    private val pal = Theme.palette(context)
 
     private val dp = resources.displayMetrics.density
-    private val rowH = 54 * dp
+    private val rowH get() = 54 * dp * scale
     private val topPad = 8 * dp
     private val bottomPad = 6 * dp
     private val sidePad = 3 * dp
     private val hGap = 6 * dp
     private val vGap = 11 * dp
     private val radius = 11 * dp
-    private var navInset = 0
+
+    var scale = 1f
+        set(value) { field = value; layoutKeys(); requestLayout(); invalidate() }
+    var hapticEnabled = true
+
+    fun preferredHeight(): Int = (topPad + 4 * rowH + bottomPad).toInt()
 
     var rows: List<List<Key>> = emptyList()
         set(value) {
@@ -81,14 +56,11 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     var enterAccent = false
         set(value) { field = value; invalidate() }
 
-    private val accent = 0xFF0A84FF.toInt()
+    private val accent = Theme.ACCENT
     private val rect = RectF()
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1f * dp }
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val bgPaint = Paint()
-    private val glowPaintA = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val glowPaintB = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif", Typeface.NORMAL)
@@ -104,26 +76,11 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     // ---------- 레이아웃 ----------
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val w = MeasureSpec.getSize(widthMeasureSpec)
-        val h = topPad + max(rows.size, 4) * rowH + bottomPad + navInset
-        setMeasuredDimension(w, h.toInt())
-    }
-
-    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
-        val b = if (Build.VERSION.SDK_INT >= 30) {
-            insets.getInsets(WindowInsets.Type.navigationBars()).bottom
-        } else {
-            @Suppress("DEPRECATION") insets.systemWindowInsetBottom
-        }
-        if (b != navInset) { navInset = b; requestLayout() }
-        return insets
+        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), preferredHeight())
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        bgPaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(), pal.bgTop, pal.bgBottom, Shader.TileMode.CLAMP)
-        glowPaintA.shader = RadialGradient(w * 0.15f, 0f, w * 0.6f, pal.glowA, 0, Shader.TileMode.CLAMP)
-        glowPaintB.shader = RadialGradient(w * 0.9f, h.toFloat(), w * 0.65f, pal.glowB, 0, Shader.TileMode.CLAMP)
         layoutKeys()
     }
 
@@ -159,15 +116,6 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     // ---------- 그리기 ----------
 
     override fun onDraw(canvas: Canvas) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        canvas.drawRect(0f, 0f, w, h, bgPaint)
-        canvas.drawRect(0f, 0f, w, h, glowPaintA)
-        canvas.drawRect(0f, 0f, w, h, glowPaintB)
-        // 상단 유리 하이라이트 라인
-        fill.shader = null
-        fill.color = pal.highlight
-        canvas.drawRect(0f, 0f, w, 0.8f * dp, fill)
 
         val pressed = active.values.toSet()
         for (row in rows) for (k in row) {
@@ -325,7 +273,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     private var dragX = 0f
 
     private fun haptic() {
-        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        if (hapticEnabled) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
     }
 
     private fun cancelTimers() {
